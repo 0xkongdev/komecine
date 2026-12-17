@@ -15,19 +15,39 @@ final class KomeCineUITests: XCTestCase {
         // Check both halves of adjacent cards after their wide posters have loaded.
         for index in 1...2 {
             for x in [0.25, 0.75, 0.95] {
-                let card = app.buttons.matching(NSPredicate(format:"label BEGINSWITH %@", "Phim thử \(index)")).firstMatch
+                let card = app.scrollViews.buttons.matching(NSPredicate(format:"label BEGINSWITH %@", "Phim thử \(index)")).firstMatch
                 XCTAssertTrue(card.waitForExistence(timeout: 5))
                 XCTAssertEqual(card.frame.width, 122, accuracy: 1)
                 app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
-                    .withOffset(CGVector(dx: 20 + CGFloat(index - 1) * 134 + 122 * x,
+                    .withOffset(CGVector(dx: card.frame.minX + 122 * x,
                                          dy: card.frame.minY + 70)).tap()
-                XCTAssertTrue(app.staticTexts["Phim thử \(index)"].waitForExistence(timeout: 5),
-                              "Tapping card \(index) at \(x) must open that movie")
-                XCTAssertFalse(app.buttons.matching(NSPredicate(format:"label BEGINSWITH %@", "Phim thử \(index)")).firstMatch.exists,
-                               "The shelf should have navigated to movie details")
-                app.navigationBars.buttons.firstMatch.tap()
+                XCTAssertTrue(app.buttons["player.fullscreen"].waitForExistence(timeout: 8),
+                              "A watched movie must open the player directly")
+                XCTAssertEqual(app.buttons["player.play"].label,"Tạm dừng","Opening a watched movie must resume playback, including a paused mini player")
+                app.buttons["player.play"].tap()
+                XCTAssertTrue(app.staticTexts["Tập 2 · Phim thử \(index)"].exists,
+                              "Tapping card \(index) at \(x) must resume that movie's saved episode")
+                app.buttons["player.back"].tap()
+                XCTAssertTrue(app.buttons["mini.close"].waitForExistence(timeout: 5))
+                if x == 0.95 { app.buttons["mini.close"].tap() }
+                XCTAssertTrue(app.staticTexts["Thư viện của bạn"].exists,
+                              "Closing resumed playback must return to the library, without a detail screen")
             }
         }
+    }
+
+    @MainActor func testUnwatchedMovieStillOpensDetails() {
+        let app = XCUIApplication()
+        app.launchEnvironment["KOMECINE_LIBRARY_PREVIEW"] = "1"
+        app.launch()
+        app.tabBars.buttons["Thư viện"].tap()
+        let movie = app.buttons.matching(NSPredicate(format:"label BEGINSWITH %@", "Phim thử 4")).firstMatch
+        for _ in 0..<3 where !movie.isHittable { app.swipeUp() }
+        XCTAssertTrue(movie.waitForExistence(timeout:5))
+        movie.tap()
+        XCTAssertTrue(app.buttons["Xem ngay"].waitForExistence(timeout:8))
+        XCTAssertTrue(app.staticTexts["Phim thử 4"].exists)
+        XCTAssertFalse(app.otherElements["Video"].exists)
     }
 
     // Ranked titles change daily and a legitimate 404 must produce an availability message.

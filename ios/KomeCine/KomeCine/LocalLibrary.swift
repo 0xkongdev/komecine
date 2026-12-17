@@ -111,4 +111,11 @@ import Combine
         guard let latest = progress[movieID], latest.episodeSlug == source.slug, latest.server == source.server else { return saved }
         return saved.map { WatchProgress.mostRecent($0, latest) } ?? latest
     }
+    func resumeSource(in detail: MovieDetail) -> PlaybackSource? {
+        if let saved = progress[detail.id],
+           let source = detail.sources.first(where: { $0.slug == saved.episodeSlug && $0.server == saved.server }) {
+            return source
+        }
+        return detail.sources.first
+    }
 }

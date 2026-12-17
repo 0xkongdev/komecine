@@ -119,12 +119,86 @@ struct Poster: View {
     }
 }
 
+private struct MovieEntryLink<Label: View>: View {
+    let movie: Movie
+    let ranking: RankedMovie?
+    let label: Label
+
+    init(movie: Movie, ranking: RankedMovie? = nil, @ViewBuilder label: () -> Label) {
+        self.movie = movie; self.ranking = ranking; self.label = label()
+    }
+
+    var body: some View {
+        NavigationLink { MovieEntryView(movie:movie,ranking:ranking) } label: { label }
+            .buttonStyle(.plain)
+    }
+}
+
+private struct MovieEntryView: View {
+    let movie: Movie
+    let ranking: RankedMovie?
+    @EnvironmentObject private var library: LocalLibrary
+    @EnvironmentObject private var playback: PlaybackCoordinator
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingDetails = false
+    @State private var resolvedDetail: MovieDetail?
+    @State private var error: String?
+    @State private var completed = false
+
+    var body: some View {
+        Group {
+            if showingDetails { MovieDetailView(movie:resolvedDetail?.movie ?? movie,initialDetail:resolvedDetail) }
+            else if let error {
+                ContentUnavailableView { Label(movie.name,systemImage:"film") } description: { Text(error) } actions: {
+                    Button("Thử lại") { Task { await open() } }
+                }
+            } else { ProgressView("Đang mở phim…") }
+        }
+        .background(Design.background.ignoresSafeArea())
+        .task { guard !completed else { return }; await open() }
+    }
+
+    private func open() async {
+        let accountID = library.accountID
+        error = nil
+        if ranking == nil, library.progress[movie.id] == nil {
+            completed = true; showingDetails = true
+            return
+        }
+        if playback.movie?.id == movie.id, playback.player != nil {
+            completed = true
+            playback.play()
+            playback.expand()
+            dismiss()
+            return
+        }
+        do {
+            let detail: MovieDetail
+            if let ranking { detail = try await APIClient.shared.resolveRanking(ranking) }
+            else { detail = try await APIClient.shared.detail(movie.slug) }
+            guard !Task.isCancelled, library.accountID == accountID else { return }
+            completed = true
+            if library.progress[detail.id] != nil, let source = library.resumeSource(in:detail) {
+                playback.open(movie:detail.movie,source:source,sources:detail.sources,description:detail.description)
+                playback.play()
+                dismiss()
+            } else {
+                resolvedDetail = detail
+                showingDetails = true
+            }
+        } catch {
+            guard !Task.isCancelled, library.accountID == accountID else { return }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
 private struct MovieCard: View {
     let movie: Movie
     var loadsPosterWhenVisible = false
     @EnvironmentObject private var library: LocalLibrary
     var body: some View {
-        NavigationLink { MovieDetailView(movie:movie) } label: {
+        MovieEntryLink(movie:movie) {
             VStack(alignment:.leading,spacing:7) {
                 Poster(url:library.posterFallbacks[movie.id] ?? movie.posterURL, fallbackURL:movie.backdropURL, alternateURL:movie.posterURL, loadsWhenVisible:loadsPosterWhenVisible).frame(width:122,height:174).clipShape(RoundedRectangle(cornerRadius:10))
                 Text(movie.name).font(.system(size:13,weight:.semibold)).lineLimit(2).multilineTextAlignment(.leading).frame(width:122,alignment:.leading)
@@ -164,7 +238,7 @@ private struct RankingShelf: View {
                 ScrollView(.horizontal,showsIndicators:false) {
                     LazyHStack(alignment:.top,spacing:12) {
                         ForEach(items) { item in
-                            NavigationLink { RankingDetailView(item:item) } label: {
+                            MovieEntryLink(movie:item.movie,ranking:item) {
                                 VStack(alignment:.leading,spacing:7) {
                                     ZStack(alignment:.bottomLeading) {
                                         Poster(url:item.movie.posterURL, fallbackURL:item.movie.backdropURL).frame(width:122,height:174).clipShape(RoundedRectangle(cornerRadius:10))
@@ -240,9 +314,7 @@ private struct Hero: View {
             if let featured { detail = try await APIClient.shared.resolveRanking(featured) }
             else { detail = try await APIClient.shared.detail(movie.slug) }
             let playableMovie = detail.movie
-            let progress = library.progress[playableMovie.id]
-            let source = detail.sources.first { $0.slug == progress?.episodeSlug && $0.server == progress?.server } ?? detail.sources.first
-            guard let source else { playbackError = "Phim này hiện chưa có nguồn phát."; return }
+            guard let source = library.resumeSource(in:detail) else { playbackError = "Phim này hiện chưa có nguồn phát."; return }
             playback.open(movie:playableMovie,source:source,sources:detail.sources,description:detail.description)
         } catch { playbackError = error.localizedDescription }
     }
@@ -529,7 +601,7 @@ private struct MovieDetailView: View {
                 if let detail {
                     Text(([detail.quality,detail.language,detail.duration]+detail.categories).filter{!$0.isEmpty}.joined(separator:"  ·  ")).font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Button { if let source=resumeSource(detail) {playback.open(movie:movie,source:source,sources:detail.sources,description:detail.description)} } label: { Label(library.progress[movie.id] == nil ? "Xem ngay" : "Tiếp tục xem",systemImage:"play.fill").font(.headline).frame(maxWidth:.infinity).padding(13).background(Design.accent,in:RoundedRectangle(cornerRadius:10)).foregroundStyle(.black) }.disabled(detail.sources.isEmpty)
+                        Button { if let source=library.resumeSource(in:detail) {playback.open(movie:movie,source:source,sources:detail.sources,description:detail.description)} } label: { Label(library.progress[movie.id] == nil ? "Xem ngay" : "Tiếp tục xem",systemImage:"play.fill").font(.headline).frame(maxWidth:.infinity).padding(13).background(Design.accent,in:RoundedRectangle(cornerRadius:10)).foregroundStyle(.black) }.disabled(detail.sources.isEmpty)
                         Button { library.toggleFavorite(movie) } label: { Image(systemName:library.favorites.contains(where:{$0.id==movie.id}) ? "heart.fill" : "heart").font(.title3).frame(width:48,height:48).background(Design.surface,in:RoundedRectangle(cornerRadius:10)) }
                     }
                     if !detail.description.isEmpty { Text(detail.description.replacingOccurrences(of:"<[^>]+>",with:"",options:.regularExpression)).font(.subheadline).foregroundStyle(.secondary).lineSpacing(4) }
@@ -549,5 +621,4 @@ private struct MovieDetailView: View {
             .task { if detail == nil { await load() } }
     }
     private func load() async { error=nil; do { detail=try await APIClient.shared.detail(movie.slug) } catch { self.error=error.localizedDescription } }
-    private func resumeSource(_ detail:MovieDetail)->PlaybackSource? { if let progress=library.progress[movie.id], let source=detail.sources.first(where:{$0.slug==progress.episodeSlug && $0.server==progress.server}) { return source }; return detail.sources.first }
 }

@@ -7,6 +7,7 @@ struct PlayerPanels: View {
     @ObservedObject var downloads: OfflineDownloads
     let favorite: Bool
     var close: () -> Void
+    var openSleepTimer: () -> Void
     var toggleFavorite: () -> Void
     var screenshot: () -> Void
     var share: () -> Void
@@ -21,6 +22,7 @@ struct PlayerPanels: View {
         case .episodes: "Danh sách phát"
         case .servers: "Nguồn phát"
         case .more: "Tùy chọn"
+        case .sleepTimer: "Hẹn giờ ngủ"
         }
     }
     var body: some View {
@@ -60,6 +62,7 @@ struct PlayerPanels: View {
                 choice(server, selected:playback.source?.server == server) { playback.changeServer(to:server); close() }
             }
         case .more: more
+        case .sleepTimer: sleepTimer
         }
     }
     private func choice(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -68,6 +71,7 @@ struct PlayerPanels: View {
                 .foregroundStyle(selected ? accent : .white).frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
                 .padding(.horizontal,12).padding(.vertical,2)
                 .background(selected ? accent.opacity(0.12) : .clear,in:RoundedRectangle(cornerRadius:8))
+                .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
     private func hint(_ text: String) -> some View { Text(text).font(.caption).foregroundStyle(.white.opacity(0.6)).lineSpacing(4).padding(.vertical,6) }
@@ -123,11 +127,38 @@ struct PlayerPanels: View {
         }
     }
     private func menuAction(_ text: String, symbol: String, id: String? = nil, action: @escaping () -> Void) -> some View {
-        Button(action:action) { Label(text,systemImage:symbol).frame(maxWidth:.infinity,minHeight:44,alignment:.leading) }
-            .buttonStyle(.plain).accessibilityIdentifier(id ?? text)
+        Button(action:action) {
+            Label(text,systemImage:symbol)
+                .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier(id ?? text)
+    }
+    private var sleepTimer: some View {
+        VStack(alignment:.leading,spacing:8) {
+            switch playback.sleepTimer {
+            case .off:
+                hint("Video sẽ tự tạm dừng khi hết giờ.")
+            case let .scheduled(deadline):
+                TimelineView(.periodic(from:.now,by:1)) { _ in
+                    let remaining = ContinuousClock.now.duration(to:deadline).components
+                    let seconds = remaining.seconds + (remaining.attoseconds > 0 ? 1 : 0)
+                    Text("Còn lại \(PlaybackMath.time(Double(seconds)))")
+                        .font(.subheadline.monospacedDigit())
+                        .accessibilityIdentifier("sleepTimer.remaining")
+                }
+                menuAction("Hủy hẹn giờ",symbol:"xmark.circle",id:"sleepTimer.cancel",action:playback.cancelSleepTimer)
+            case .expired:
+                hint("Đã tạm dừng theo hẹn giờ.")
+            }
+            ForEach([15, 30, 45, 60, 90],id:\.self) { minutes in
+                choice("\(minutes) phút",selected:false) { playback.setSleepTimer(for:.seconds(minutes * 60)) }
+                    .accessibilityIdentifier("sleepTimer.\(minutes)")
+            }
+        }
     }
     private var more: some View {
         VStack(alignment:.leading,spacing:10) {
+            menuAction("Hẹn giờ ngủ",symbol:"moon",id:"player.sleepTimer",action:openSleepTimer)
             menuAction(favorite ? "Bỏ khỏi danh sách xem" : "Thêm vào danh sách xem",symbol:favorite ? "checkmark.square" : "plus.square", action:toggleFavorite)
             menuAction("Tải tập này",symbol:"arrow.down.circle", action:download)
             if let record = downloads.records.first(where: { $0.movie.id == playback.movie?.id && $0.source.id == playback.source?.id }) {

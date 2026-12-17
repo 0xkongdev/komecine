@@ -26,6 +26,7 @@ struct DownloadRecord: Codable, Identifiable {
     private let identifier: String
     var backgroundCompletion: (() -> Void)?
     private var restored = false
+    private var progressObservers: [String: NSKeyValueObservation] = [:]
     private lazy var session = AVAssetDownloadURLSession(configuration:.background(withIdentifier:identifier), assetDownloadDelegate:self, delegateQueue:.main)
 
     init(defaults: UserDefaults = .standard, identifier: String = "app.komecine.offline-assets") {
@@ -52,9 +53,7 @@ struct DownloadRecord: Codable, Identifiable {
     func localURL(movie: Movie, source: PlaybackSource) -> URL? {
         guard let record = records.first(where: { $0.movie.id == movie.id && $0.source.id == source.id && $0.status == .ready }),
               let path = record.assetPath else { return nil }
-        let url = URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent(path)
-        guard FileManager.default.fileExists(atPath:url.path), AVURLAsset(url:url).assetCache?.isPlayableOffline == true else { return nil }
-        return url
+        return playableAssetURL(at: path)
     }
     func download(movie: Movie, source: PlaybackSource) {
         if let existing = records.first(where: { $0.movie.id == movie.id && $0.source.id == source.id }) {
@@ -66,27 +65,36 @@ struct DownloadRecord: Codable, Identifiable {
             record.status = .failed; record.error = "Nguồn này không hỗ trợ tải xuống."; store(record); return
         }
         let asset = AVURLAsset(url:url)
-        guard let task = session.makeAssetDownloadTask(asset:asset, assetTitle:"\(movie.name) · \(source.name)", assetArtworkData:nil, options:nil) else {
-            record.status = .failed; record.error = "Không tạo được bản tải cho nguồn này."; store(record); return
-        }
-        task.taskDescription = record.id; store(record); task.resume()
+        let configuration = AVAssetDownloadConfiguration(asset: asset, title: "\(movie.name) · \(source.name)")
+        let task = session.makeAssetDownloadTask(downloadConfiguration: configuration)
+        task.taskDescription = record.id
+        store(record)
+        observeProgress(of: task, id: record.id)
+        task.resume()
     }
     func cancel(_ id: String) { remove(id) }
     func remove(_ id: String) {
         guard let record = records.first(where: { $0.id == id }) else { return }
+        progressObservers.removeValue(forKey: id)
         session.getAllTasks { tasks in tasks.filter { $0.taskDescription == id }.forEach { $0.cancel() } }
-        if let path = record.assetPath { try? FileManager.default.removeItem(at:URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent(path)) }
+        if let path = record.assetPath { try? FileManager.default.removeItem(at: assetURL(for: path)) }
         all.removeAll { $0.id == id }; persist()
     }
     func restoreTasks() {
         guard !restored else { return }; restored = true
+        let restoring = Set(all.filter { $0.status == .downloading }.map(\.id))
         session.getAllTasks { [weak self] tasks in
             let ids = Set(tasks.compactMap(\.taskDescription))
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                for index in self.all.indices where self.all[index].status == .downloading && !ids.contains(self.all[index].id) {
+                let downloading = Set(self.all.filter { $0.status == .downloading }.map(\.id))
+                for task in tasks {
+                    guard let id = task.taskDescription, downloading.contains(id), self.progressObservers[id] == nil else { continue }
+                    self.observeProgress(of: task, id: id)
+                }
+                for index in self.all.indices where self.all[index].status == .downloading && restoring.contains(self.all[index].id) && !ids.contains(self.all[index].id) {
                     if let path = self.all[index].assetPath,
-                       AVURLAsset(url:URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent(path)).assetCache?.isPlayableOffline == true {
+                       self.playableAssetURL(at: path) != nil {
                         self.all[index].status = .ready; self.all[index].progress = 1
                     } else {
                         self.all[index].status = .failed; self.all[index].error = "Lượt tải đã gián đoạn. Chọn tải lại để tiếp tục."
@@ -96,20 +104,43 @@ struct DownloadRecord: Codable, Identifiable {
             }
         }
     }
+    private func observeProgress(of task: URLSessionTask, id: String) {
+        progressObservers[id] = task.progress.observe(\.fractionCompleted, options: [.initial, .new]) { [weak self] progress, _ in
+            let fraction = progress.fractionCompleted
+            Task { @MainActor [weak self] in self?.updateProgress(id: id, fraction: fraction) }
+        }
+    }
     private func publish() { records = all.filter { $0.owner == owner }.sorted { $0.createdAt > $1.createdAt } }
     private func persist() { defaults.set(try? JSONEncoder().encode(all), forKey:"offline.records"); publish() }
-    private func didDownload(id: String, location: URL) {
-        guard let index = all.firstIndex(where: { $0.id == id }) else { try? FileManager.default.removeItem(at:location); return }
-        let home = URL(fileURLWithPath:NSHomeDirectory()).path + "/"
-        guard location.path.hasPrefix(home) else { return }
-        all[index].assetPath = String(location.path.dropFirst(home.count)); persist()
+    private func assetURL(for path: String) -> URL {
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path) }
+        return URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(path)
+    }
+    private func playableAssetURL(at path: String) -> URL? {
+        let url = assetURL(for: path)
+        guard FileManager.default.fileExists(atPath: url.path), AVURLAsset(url: url).assetCache?.isPlayableOffline == true else { return nil }
+        return url
+    }
+    private func saveDownloadLocation(id: String, location: URL) {
+        guard location.isFileURL else { return }
+        guard let index = all.firstIndex(where: { $0.id == id }) else {
+            try? FileManager.default.removeItem(at: location)
+            return
+        }
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
+        let path = location.resolvingSymlinksInPath().path
+        let storedPath = path.hasPrefix(home) ? String(path.dropFirst(home.count)) : location.path
+        guard all[index].assetPath != storedPath else { return }
+        all[index].assetPath = storedPath
+        persist()
     }
     private func completed(id: String, error: Error?) {
+        progressObservers.removeValue(forKey: id)
         guard let index = all.firstIndex(where: { $0.id == id }) else { return }
         if error != nil {
             all[index].status = .failed; all[index].error = "Không tải được nguồn này. Kiểm tra mạng rồi thử lại."
         } else if let path = all[index].assetPath,
-                  AVURLAsset(url:URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent(path)).assetCache?.isPlayableOffline == true {
+                  playableAssetURL(at: path) != nil {
             all[index].status = .ready; all[index].progress = 1; all[index].error = nil
         } else {
             all[index].status = .failed; all[index].error = "Nguồn phim chưa cung cấp bản xem ngoại tuyến dùng được."
@@ -119,23 +150,25 @@ struct DownloadRecord: Codable, Identifiable {
 }
 
 extension OfflineDownloads: AVAssetDownloadDelegate {
+    nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, willDownloadTo location: URL) {
+        guard let id = assetDownloadTask.taskDescription else { return }
+        MainActor.assumeIsolated { saveDownloadLocation(id: id, location: location) }
+    }
+
     nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didFinishDownloadingTo location: URL) {
         guard let id = assetDownloadTask.taskDescription else { return }
-        Task { @MainActor [weak self] in self?.didDownload(id:id, location:location) }
-    }
-    nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange, totalTimeRangesLoaded loadedTimeRanges: [NSValue], timeRangeExpectedToLoad: CMTimeRange) {
-        guard let id = assetDownloadTask.taskDescription else { return }
-        let total = timeRangeExpectedToLoad.duration.seconds
-        guard total.isFinite, total > 0 else { return }
-        let fraction = loadedTimeRanges.reduce(0.0) { $0 + $1.timeRangeValue.duration.seconds } / total
-        Task { @MainActor [weak self] in self?.updateProgress(id:id, fraction:fraction) }
+        MainActor.assumeIsolated { saveDownloadLocation(id: id, location: location) }
     }
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let id = task.taskDescription else { return }
-        Task { @MainActor [weak self] in self?.completed(id:id, error:error) }
+        MainActor.assumeIsolated { completed(id: id, error: error) }
     }
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        Task { @MainActor [weak self] in let completion = self?.backgroundCompletion; self?.backgroundCompletion = nil; completion?() }
+        MainActor.assumeIsolated {
+            let completion = backgroundCompletion
+            backgroundCompletion = nil
+            completion?()
+        }
     }
 }
 

@@ -1,6 +1,12 @@
 import Foundation
 
-enum PlayerPanel: String, CaseIterable { case speed, quality, captions, episodes, servers, more }
+enum PlayerPanel: String, CaseIterable { case speed, quality, captions, episodes, servers, more, sleepTimer }
+
+enum SleepTimerState: Equatable {
+    case off
+    case scheduled(until: ContinuousClock.Instant)
+    case expired
+}
 
 struct PlayerInteractionState {
     private(set) var visible = true

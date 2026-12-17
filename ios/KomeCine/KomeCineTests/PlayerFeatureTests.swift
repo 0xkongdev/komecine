@@ -4,6 +4,57 @@ import AVFoundation
 @testable import KomeCine
 
 struct PlayerFeatureTests {
+    @MainActor @Test func videoVolumeAttenuatesPlaybackAcrossEpisodes() throws {
+        let url = try #require(Bundle.main.url(forResource:"player-preview",withExtension:"mp4"))
+        let playback = PlaybackCoordinator()
+        let movie = Movie(id:"volume",slug:"volume",name:"Movie",originName:"",posterURL:nil,backdropURL:nil,year:nil)
+        let first = PlaybackSource(server:"S",name:"1",slug:"1",url:url.absoluteString)
+        let next = PlaybackSource(server:"S",name:"2",slug:"2",url:url.absoluteString)
+        playback.open(movie:movie,source:first,sources:[first,next])
+        defer { playback.stop() }
+
+        #expect(playback.player?.volume == 1)
+        playback.volume = 0.5
+        #expect(playback.player?.volume == 0.25)
+        playback.change(to:next)
+        #expect(playback.player?.volume == 0.25)
+        playback.volume = 0
+        #expect(playback.player?.volume == 0)
+        playback.volume = 1
+        #expect(playback.player?.volume == 1)
+    }
+
+    @MainActor @Test func reopeningMovieRestoresSavedEpisodeServerAndPosition() throws {
+        let defaults = UserDefaults(suiteName:UUID().uuidString)!
+        let library = LocalLibrary(defaults:defaults)
+        let video = try #require(Bundle.main.url(forResource:"player-preview",withExtension:"mp4"))
+        let movie = Movie(id:"resume",slug:"resume",name:"Movie",originName:"",posterURL:nil,backdropURL:nil,year:nil)
+        let first = PlaybackSource(server:"Vietsub",name:"1",slug:"1",url:video.absoluteString)
+        let sameEpisode = PlaybackSource(server:"Vietsub",name:"2",slug:"2",url:video.absoluteString)
+        let saved = PlaybackSource(server:"Lồng tiếng",name:"2",slug:"2",url:video.absoluteString)
+        let detail = MovieDetail(id:movie.id,slug:movie.slug,name:movie.name,originName:"",posterURL:nil,backdropURL:nil,year:nil,
+                                 description:"",type:"series",status:"",duration:"",quality:"",language:"",categories:[],countries:[],sources:[first,sameEpisode,saved])
+        #expect(library.progress[movie.id] == nil)
+        #expect(library.resumeSource(in:detail) == first)
+        library.record(movie,source:saved,position:24,duration:60)
+
+        let restored = LocalLibrary(defaults:defaults)
+        let source = try #require(restored.resumeSource(in:detail))
+        #expect(source == saved)
+        let playback = PlaybackCoordinator()
+        let sync = CloudSync(defaults:defaults)
+        playback.configure(library:restored,sync:sync)
+        playback.open(movie:movie,source:source,sources:detail.sources)
+        defer { playback.stop() }
+        #expect(playback.source == saved)
+        #expect(playback.position == 24)
+
+        restored.setAccount("another-account")
+        restored.setAccount("unwatched-account")
+        #expect(restored.progress[movie.id] == nil)
+        #expect(restored.resumeSource(in:detail) == first)
+    }
+
     @MainActor @Test func expandingDuringDismissalWaitsForPresentationToFinish() {
         let playback = PlaybackCoordinator()
         let movie = Movie(id:"transition",slug:"transition",name:"Movie",originName:"",posterURL:nil,backdropURL:nil,year:nil)
@@ -93,6 +144,76 @@ struct PlayerFeatureTests {
         #expect(playback.player?.rate == 0)
         playback.togglePlayback()
         #expect(playback.player?.rate == 1.5)
+    }
+
+    @MainActor @Test func sleepTimerPausesMinimizedPlaybackAndCancelsAutoNext() async throws {
+        let url = try #require(Bundle.main.url(forResource:"player-preview",withExtension:"mp4"))
+        let playback = PlaybackCoordinator()
+        let movie = Movie(id:"sleep-timer",slug:"sleep-timer",name:"Movie",originName:"",posterURL:nil,backdropURL:nil,year:nil)
+        let first = PlaybackSource(server:"S",name:"1",slug:"1",url:url.absoluteString)
+        let next = PlaybackSource(server:"S",name:"2",slug:"2",url:url.absoluteString)
+        playback.open(movie:movie,source:first,sources:[first,next])
+        defer { playback.stop() }
+        let item = try #require(playback.player?.currentItem)
+
+        playback.minimize()
+        playback.setSleepTimer(for:.seconds(1))
+        let end = Notification(name:.AVPlayerItemDidPlayToEndTime,object:item)
+        NotificationCenter.default.post(end)
+        for _ in 0..<50 {
+            if playback.countdown > 0 { break }
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        #expect(playback.countdown > 0)
+        playback.beginBoost()
+        for _ in 0..<200 {
+            if playback.sleepTimer == .expired { break }
+            try await Task.sleep(for:.milliseconds(10))
+        }
+
+        #expect(playback.sleepTimer == .expired)
+        #expect(!playback.isExpanded)
+        #expect(!playback.isPlaying)
+        #expect(playback.player?.rate == 0)
+        #expect(playback.source == first)
+        #expect(playback.countdown == 0)
+        playback.endBoost()
+        NotificationCenter.default.post(end)
+        try await Task.sleep(for:.milliseconds(50))
+        #expect(playback.player?.rate == 0)
+        #expect(playback.countdown == 0)
+        playback.togglePlayback()
+        #expect(playback.sleepTimer == .off)
+        #expect(playback.player?.rate == 1)
+    }
+
+    @MainActor @Test func sleepTimerCanBeReplacedAndCancelledAcrossEpisodes() async throws {
+        let url = try #require(Bundle.main.url(forResource:"player-preview",withExtension:"mp4"))
+        let playback = PlaybackCoordinator()
+        let movie = Movie(id:"timer-episodes",slug:"timer-episodes",name:"Movie",originName:"",posterURL:nil,backdropURL:nil,year:nil)
+        let first = PlaybackSource(server:"S",name:"1",slug:"1",url:url.absoluteString)
+        let next = PlaybackSource(server:"S",name:"2",slug:"2",url:url.absoluteString)
+        playback.open(movie:movie,source:first,sources:[first,next])
+        defer { playback.stop() }
+
+        playback.setSleepTimer(for:.milliseconds(10))
+        let initialTimer = playback.sleepTimer
+        playback.setSleepTimer(for:.seconds(60))
+        let replacement = playback.sleepTimer
+        #expect(replacement != initialTimer)
+        playback.change(to:next)
+        try await Task.sleep(for:.milliseconds(50))
+        #expect(playback.sleepTimer == replacement)
+        #expect(playback.source == next)
+
+        playback.setSleepTimer(for:.milliseconds(10))
+        playback.cancelSleepTimer()
+        try await Task.sleep(for:.milliseconds(50))
+        #expect(playback.sleepTimer == .off)
+
+        playback.setSleepTimer(for:.seconds(60))
+        playback.stop()
+        #expect(playback.sleepTimer == .off)
     }
 
     @MainActor @Test func downloadsMigrateGuestOnceAndFilterOldOwnerCallbacks() {

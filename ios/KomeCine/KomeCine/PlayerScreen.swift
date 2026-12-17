@@ -10,6 +10,8 @@ struct PlayerScreen: View {
     @State private var timerID = UUID()
     @State private var feedback: String?
     @State private var feedbackID = UUID()
+    @State private var skipFeedback: (forward: Bool, seconds: Double)?
+    @State private var skipFeedbackID = UUID()
     @State private var previewPosition: Double?
     @State private var dragOrigin: Double?
     @State private var adjustOrigin: Double?
@@ -33,7 +35,7 @@ struct PlayerScreen: View {
                     HStack {
                         Spacer(minLength:0)
                         PlayerPanels(panel:panel,playback:playback,presentation:playback.presentation,downloads:downloads,favorite:isFavorite,
-                                     close:closePanel,toggleFavorite:toggleFavorite,screenshot:capture,share:share,download:download)
+                                     close:closePanel,openSleepTimer:{ open(.sleepTimer) },toggleFavorite:toggleFavorite,screenshot:capture,share:share,download:download)
                             .frame(width:min(360,geometry.size.width * 0.88))
                             .padding(.top,landscape ? 12 : geometry.safeAreaInsets.top + 8)
                             .padding(.bottom,max(12,geometry.safeAreaInsets.bottom))
@@ -55,9 +57,24 @@ struct PlayerScreen: View {
             do { try await Task.sleep(for:.seconds(1.2)) } catch { return }
             guard !Task.isCancelled, !interaction.isInteracting else { return }; feedback = nil
         }
+        .task(id:skipFeedbackID) {
+            guard skipFeedback != nil else { return }
+            do { try await Task.sleep(for:.seconds(0.7)) } catch { return }
+            guard !Task.isCancelled else { return }
+            skipFeedback = nil
+        }
         .onAppear { interaction = PlayerInteractionState(); timerID = UUID() }
-        .onChange(of:playback.isPlaying) { _, _ in reveal() }
+        .onChange(of:playback.boosted ? nil : playback.isPlaying) { wasPlaying, isPlaying in
+            // Starting a boost or restoring the previous playback state should preserve control visibility.
+            guard wasPlaying != nil, let isPlaying else { return }
+            // Buffering during a seek must not reveal hidden controls when playback resumes.
+            if !isPlaying && !playback.isBuffering { reveal() }
+            else if interaction.visible { timerID = UUID() }
+        }
         .onChange(of:playback.source?.id) { _, _ in reveal() }
+        .onChange(of:playback.sleepTimer) { _, state in
+            if state == .expired { reveal(); notify("Đã tạm dừng theo hẹn giờ") }
+        }
         .onChange(of:voiceOver) { _, _ in reveal() }
         .onDisappear { playback.endBoost(); playback.presentation.restoreBrightness() }
         .sheet(isPresented:$sharing) { PlayerShareSheet(items:shareItems) }
@@ -65,10 +82,19 @@ struct PlayerScreen: View {
     }
 
     private var isFavorite: Bool { library.favorites.contains { $0.id == playback.movie?.id } }
-    private func reveal() { interaction.reveal(); timerID = UUID() }
+    private func reveal() { skipFeedback = nil; interaction.reveal(); timerID = UUID() }
     private func closePanel() { withAnimation(.easeInOut(duration:0.2)) { interaction.closePanel() }; timerID = UUID() }
     private func open(_ panel: PlayerPanel) { withAnimation(.easeInOut(duration:0.2)) { interaction.open(panel) }; timerID = UUID() }
-    private func notify(_ text: String) { feedback = text; feedbackID = UUID() }
+    private func notify(_ text: String) { skipFeedback = nil; feedback = text; feedbackID = UUID() }
+    private func skip(_ amount: Double) {
+        let previousPosition = playback.position
+        playback.skip(amount)
+        let forward = amount > 0
+        let previousSeconds = skipFeedback?.forward == forward ? (skipFeedback?.seconds ?? 0) : 0
+        skipFeedback = (forward, previousSeconds + abs(playback.position - previousPosition))
+        skipFeedbackID = UUID()
+        feedback = nil
+    }
     private func toggleFavorite() { if let movie = playback.movie { library.toggleFavorite(movie); notify(isFavorite ? "Đã thêm vào danh sách xem" : "Đã bỏ khỏi danh sách xem") } }
     private func download() {
         guard let movie = playback.movie, let source = playback.source else { return }
@@ -96,12 +122,13 @@ struct PlayerScreen: View {
 
     private var actions: PlayerSurfaceActions {
         PlayerSurfaceActions(tap:{
+            skipFeedback = nil
             if voiceOver { reveal() } else { withAnimation(.easeInOut(duration:0.2)) { interaction.toggle() }; timerID = UUID() }
-        },skip:{ amount in playback.skip(amount); notify(amount > 0 ? "+10 giây" : "−10 giây"); reveal() },boost:{ active in
+        },skip:skip,boost:{ active in
             interaction.isInteracting = active
             if active { playback.beginBoost(); notify("Đang phát 2×") }
             else { playback.endBoost(); feedback = nil }
-            reveal()
+            timerID = UUID()
         },scrub:{ fraction, ended in
             if dragOrigin == nil { dragOrigin = playback.position }
             interaction.isInteracting = !ended
@@ -113,7 +140,8 @@ struct PlayerScreen: View {
         },adjust:{ brightness, amount, ended in
             interaction.isInteracting = !ended
             if adjustOrigin == nil { adjustOrigin = brightness ? playback.presentation.brightness : Double(playback.volume) }
-            let value = min(1,max(0,(adjustOrigin ?? 0) + amount))
+            let adjustment = brightness ? amount : amount * 2
+            let value = min(1,max(0,(adjustOrigin ?? 0) + adjustment))
             if brightness { playback.presentation.setBrightness(value) } else { playback.volume = Float(value) }
             notify("\(brightness ? "Độ sáng" : "Âm lượng video") \(Int(value * 100))%")
             if ended { adjustOrigin = nil }
@@ -162,14 +190,33 @@ struct PlayerScreen: View {
                         HStack { Button("Thử lại") { playback.retry(); reveal() }; Button("Đổi server") { open(.servers) } }.buttonStyle(.bordered)
                     }.padding(20).background(.black.opacity(0.75),in:RoundedRectangle(cornerRadius:12)).padding(.horizontal,60)
                 } else if playback.isBuffering || capturing { ProgressView().tint(.white).scaleEffect(1.3).allowsHitTesting(false) }
-                else if interaction.visible && !playback.isPlaying {
-                    Button { playback.togglePlayback(); reveal() } label: { Image(systemName:"play.fill").font(.system(size:landscape ? 60 : 40)).frame(width:90,height:90) }
-                        .buttonStyle(.plain).accessibilityLabel("Phát video").accessibilityIdentifier("player.centerPlay")
+                else if interaction.visible {
+                    Button { playback.togglePlayback(); reveal() } label: { Image(systemName:playback.isPlaying ? "pause.fill" : "play.fill").font(.system(size:landscape ? 40 : 28)).frame(width:90,height:90).contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(playback.isPlaying ? "Tạm dừng video" : "Phát video")
+                        .accessibilityIdentifier(playback.isPlaying ? "player.centerPause" : "player.centerPlay")
                 }
             }
             if let feedback {
                 Text(feedback).font(.headline.monospacedDigit()).padding(.horizontal,20).padding(.vertical,12)
                     .background(.black.opacity(0.65),in:RoundedRectangle(cornerRadius:10)).allowsHitTesting(false)
+            }
+            if let skipFeedback {
+                GeometryReader { geometry in
+                    VStack(spacing:3) {
+                        Image(systemName:skipFeedback.forward ? "forward.fill" : "backward.fill")
+                            .font(.system(size:20,weight:.semibold))
+                            .foregroundStyle(.orange)
+                        Text("\(Int(skipFeedback.seconds.rounded())) giây")
+                            .font(.system(size:11,weight:.medium).monospacedDigit())
+                    }
+                    .fixedSize()
+                    .position(x:geometry.size.width * (skipFeedback.forward ? 0.75 : 0.25),y:geometry.size.height / 2)
+                    .accessibilityElement(children:.ignore)
+                    .accessibilityLabel("\(skipFeedback.forward ? "Tua tiến" : "Tua lùi") \(Int(skipFeedback.seconds.rounded())) giây")
+                    .accessibilityIdentifier(skipFeedback.forward ? "player.skipFeedback.forward" : "player.skipFeedback.backward")
+                }
+                .allowsHitTesting(false)
             }
             if playback.countdown > 0 {
                 VStack { Spacer(); HStack { Text("Tập tiếp theo sau \(playback.countdown) giây"); Button("Hủy") { playback.cancelNext() } }.font(.subheadline).padding(14).background(.black.opacity(0.85),in:RoundedRectangle(cornerRadius:10)).padding(.bottom,100) }
@@ -197,12 +244,12 @@ struct PlayerScreen: View {
                 HStack(spacing:12) { clock; scrubber }
                 HStack(spacing:6) {
                     playButton
-                    icon("Tập tiếp theo",symbol:"forward.end.fill",id:"player.next") { if let next = playback.nextSource { playback.change(to:next); reveal() } }.disabled(playback.nextSource == nil).opacity(playback.nextSource == nil ? 0.35 : 1)
                     Spacer(minLength:8)
                     textControl("Tốc độ \(speedTitle)",text:playback.selectedSpeed == 1 ? "SPEED" : speedTitle,id:"player.speed") { open(.speed) }
                     textControl("Chất lượng",text:playback.selectedQuality.map { "\($0)p" } ?? "AUTO",id:"player.quality") { open(.quality) }
                     textControl("Phụ đề",text:"CC",id:"player.captions") { open(.captions) }
                     icon("Chọn tập",symbol:"rectangle.stack",id:"player.episodes") { open(.episodes) }
+                    icon("Tập tiếp theo",symbol:"forward.end.fill",id:"player.next") { if let next = playback.nextSource { playback.change(to:next); reveal() } }.disabled(playback.nextSource == nil).opacity(playback.nextSource == nil ? 0.35 : 1)
                     fullscreen(landscape:true)
                 }
             } else {

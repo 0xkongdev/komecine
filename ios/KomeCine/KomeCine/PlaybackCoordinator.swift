@@ -17,6 +17,7 @@ struct PlayerMediaTrack: Identifiable {
     @Published private(set) var player: AVPlayer?
     @Published var isExpanded = false
     @Published private(set) var countdown = 0
+    @Published private(set) var sleepTimer: SleepTimerState = .off
     @Published private(set) var position = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var buffered = 0.0
@@ -48,7 +49,9 @@ struct PlayerMediaTrack: Identifiable {
         value.onRestore = { [weak self] in self?.expand() }
         return value
     }()
-    @Published var volume: Float = 1 { didSet { player?.volume = volume } }
+    @Published var volume: Float = 1 { didSet { player?.volume = playbackGain } }
+    // Apply stronger attenuation as the slider moves toward silence.
+    private var playbackGain: Float { volume * volume }
     var offlineURL: ((Movie, PlaybackSource) -> URL?)?
     private weak var library: LocalLibrary?
     private weak var sync: CloudSync?
@@ -56,6 +59,7 @@ struct PlayerMediaTrack: Identifiable {
     private var observations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var nextTask: Task<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
     private var metadataTask: Task<Void, Never>?
     private var token = UUID()
     private var lastSaved = Date.distantPast
@@ -127,13 +131,33 @@ struct PlayerMediaTrack: Identifiable {
         finishItem(); start(source, resume:resume, restoring:choices)
     }
     func cancelNext() { nextTask?.cancel(); nextTask = nil; countdown = 0 }
+    func setSleepTimer(for duration: Duration) {
+        guard player != nil, duration > .zero else { return }
+        let deadline = ContinuousClock.now.advanced(by:duration)
+        sleepTimerTask?.cancel()
+        sleepTimer = .scheduled(until:deadline)
+        sleepTimerTask = Task { [weak self] in
+            do { try await Task.sleep(until:deadline, clock:.continuous) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.expireSleepTimerIfNeeded()
+        }
+    }
+    func cancelSleepTimer() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimer = .off
+    }
     func stop() {
+        cancelSleepTimer()
         expandAfterDismissal = false; presentation.expanded = false; dismissing = isExpanded || dismissing
         presentation.stopPiP(); presentation.setLandscape(false); presentation.restoreBrightness(); endBoost(); cancelNext(); finishItem(); sync?.saveProgressNow()
         player?.pause(); player = nil; isExpanded = false; movie = nil; source = nil; sources = []
         isPlaying = false; wantsToPlay = false; position = 0; duration = 0; error = nil
     }
-    func play() { wantsToPlay = true; player?.playImmediately(atRate:effectiveSpeed) }
+    func play() {
+        if sleepTimer == .expired { sleepTimer = .off }
+        wantsToPlay = true; player?.playImmediately(atRate:effectiveSpeed)
+    }
     func pause() { wantsToPlay = false; player?.pause(); isPlaying = false }
     func togglePlayback() { wantsToPlay ? pause() : play() }
     func setSpeed(_ value: Float) {
@@ -205,7 +229,7 @@ struct PlayerMediaTrack: Identifiable {
         let item = AVPlayerItem(url:url)
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
         item.add(output); imageOutput = output
-        let p = player ?? AVPlayer(); player = p; p.replaceCurrentItem(with:item); p.volume = volume
+        let p = player ?? AVPlayer(); player = p; p.replaceCurrentItem(with:item); p.volume = playbackGain
         let session = token
         observations = [
             item.observe(\.status, options:[.initial, .new]) { [weak self] item, _ in
@@ -223,6 +247,7 @@ struct PlayerMediaTrack: Identifiable {
                         self.wantsToPlay = false
                         if self.boosted { self.wasPlayingBeforeBoost = false }
                     } else if p.timeControlStatus == .playing {
+                        if self.sleepTimer == .expired { self.sleepTimer = .off }
                         self.wantsToPlay = true
                         if p.rate != self.effectiveSpeed { p.rate = self.effectiveSpeed }
                     }
@@ -316,15 +341,32 @@ struct PlayerMediaTrack: Identifiable {
         let attributes: [String: Any] = [kCMTextMarkupAttribute_RelativeFontSize as String:captionSize / 20 * 100]
         if let rule = AVTextStyleRule(textMarkupAttributes:attributes) { player?.currentItem?.textStyleRules = [rule] }
     }
+    private func expireSleepTimerIfNeeded() {
+        guard case let .scheduled(deadline) = sleepTimer, ContinuousClock.now >= deadline else { return }
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepTimer = .expired
+        cancelNext()
+        boosted = false
+        pause()
+        isBuffering = false
+        refreshClock()
+        save()
+        sync?.saveProgressNow()
+    }
     private func scheduleNext() {
-        guard let next = nextSource else { return }
+        expireSleepTimerIfNeeded()
+        guard sleepTimer != .expired, let next = nextSource else { return }
         cancelNext(); countdown = 5
         nextTask = Task { [weak self] in
             for value in (1...5).reversed() {
                 guard !Task.isCancelled, let self else { return }; self.countdown = value
                 do { try await Task.sleep(for:.seconds(1)) } catch { return }
             }
-            guard !Task.isCancelled, let self else { return }; self.countdown = 0; self.change(to:next)
+            guard !Task.isCancelled, let self else { return }
+            self.expireSleepTimerIfNeeded()
+            guard self.sleepTimer != .expired else { return }
+            self.countdown = 0; self.change(to:next)
         }
     }
     private func save() {

@@ -41,6 +41,9 @@ struct APIClient {
         return try self.page(await get(backend == nil ? "/v1/api/tim-kiem" : "/v1/search",query:query))
     }
     func detail(_ slug: String) async throws -> MovieDetail {
+        #if DEBUG
+        if let detail = LibraryDebugPreview.detailIfRequested(slug:slug) { return detail }
+        #endif
         guard !slug.contains("/"), !slug.isEmpty else { throw APIError.invalidResponse }
         let data=try await get(backend == nil ? "/phim/\(slug)" : "/v1/movies/\(slug)")
         if backend != nil { return try JSONDecoder().decode(MovieDetail.self,from:data) }; return try KKPhimAdapter.decodeDetail(data)
